@@ -207,3 +207,68 @@ curl -H "Authorization: Bearer eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJyb2xl
 | `DATABASE_PORT`      | Porta do PostgreSQL    | `5432`             |
 | `DATABASE_NAME`      | Nome do banco          | `techchallenge-db` |
 | `JWT_SECRET_KEY`     | Chave secreta para JWT | `jwt-token`        |
+
+## Kubernetes
+
+O diretório `/k8s` contem os manifests para deploy em Kubernetes (local ou cloud).
+
+### Arquivos
+
+| Arquivo | Conteudo |
+| ------- | -------- |
+| `namespace.yaml` | Namespace `workshop` |
+| `configmap.yaml` | ConfigMap com variaveis nao-sensiveis |
+| `secret.yaml` | Secret com `DATABASE_PASSWORD` e `JWT_SECRET_KEY` |
+| `api-deployment.yaml` | Deployment da API (2 replicas, probes, resources) |
+| `api-service.yaml` | Service ClusterIP da API |
+| `api-hpa.yaml` | HPA escalando 2-10 replicas por CPU/memoria |
+| `postgres-deployment.yaml` | StatefulSet do Postgres com PVC e init scripts |
+| `postgres-service.yaml` | Service ClusterIP do Postgres |
+| `postgres-init-scripts.yaml` | ConfigMap com schema SQL de inicializacao |
+| `mailhog-deployment.yaml` | Deployment do MailHog para teste de email |
+| `mailhog-service.yaml` | Service ClusterIP do MailHog |
+
+### Deploy com Postgres no cluster (padrao)
+
+```bash
+kubectl apply -f k8s/namespace.yaml
+kubectl apply -f k8s/configmap.yaml -f k8s/secret.yaml
+kubectl apply -f k8s/postgres-init-scripts.yaml
+kubectl apply -f k8s/postgres-deployment.yaml -f k8s/postgres-service.yaml
+kubectl apply -f k8s/mailhog-deployment.yaml -f k8s/mailhog-service.yaml
+kubectl apply -f k8s/api-deployment.yaml -f k8s/api-service.yaml -f k8s/api-hpa.yaml
+```
+
+O Postgres e inicializado com o schema completo (tabelas, indexes e foreign keys) via ConfigMap `postgres-init-scripts`. Os dados persistem em um PVC de 5Gi provisionado pelo StatefulSet.
+
+### Deploy com banco externo (RDS, Cloud SQL, etc)
+
+Para usar um banco gerenciado externo, basta:
+
+1. **Nao aplicar** os manifests do Postgres:
+   ```bash
+   # Pular: postgres-deployment.yaml, postgres-service.yaml, postgres-init-scripts.yaml
+   ```
+
+2. **Atualizar o ConfigMap** com o host do banco externo:
+   ```yaml
+   data:
+     DATABASE_HOST: "meu-rds.amazonaws.com"
+     DATABASE_PORT: "5432"
+   ```
+
+3. **Atualizar o Secret** com as credenciais reais:
+   ```yaml
+   stringData:
+     DATABASE_PASSWORD: "senha-segura-do-rds"
+   ```
+
+4. Aplicar apenas os demais manifests:
+   ```bash
+   kubectl apply -f k8s/namespace.yaml
+   kubectl apply -f k8s/configmap.yaml -f k8s/secret.yaml
+   kubectl apply -f k8s/mailhog-deployment.yaml -f k8s/mailhog-service.yaml
+   kubectl apply -f k8s/api-deployment.yaml -f k8s/api-service.yaml -f k8s/api-hpa.yaml
+   ```
+
+> O schema deve ser criado previamente no banco externo. Execute as migrations locais ou aplique o SQL do ConfigMap `postgres-init-scripts.yaml` manualmente.
