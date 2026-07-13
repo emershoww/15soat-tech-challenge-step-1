@@ -3,10 +3,11 @@ package service
 import (
 	"context"
 	"fmt"
+	"log"
 	"time"
 
-	"github.com/ESSantana/15soat-tech-challenge-step-1/internal/repository"
-	"github.com/ESSantana/15soat-tech-challenge-step-1/packages/email"
+	"github.com/ESSantana/15soat-tech-challenge-step-1/internal/application"
+	"github.com/ESSantana/15soat-tech-challenge-step-1/internal/domain"
 	"github.com/google/uuid"
 )
 
@@ -17,34 +18,34 @@ const (
 )
 
 type BudgetService interface {
-	GenerateAndSendBudget(ctx context.Context, workOrderID uuid.UUID) error
+	GenerateAndSendBudget(ctx context.Context, workOrderID uuid.UUID, previousStatus *domain.WorkOrderStatus) error
 }
 
 type budgetService struct {
-	woRepo    repository.WorkOrderRepository
-	wosRepo   repository.WorkOrderServiceRepository
-	custRepo  repository.CustomerRepository
-	emailProv email.Provider
-	baseURL   string
+	woRepo   application.WorkOrderRepository
+	wosRepo  application.WorkOrderServiceRepository
+	custRepo application.CustomerRepository
+	notifier application.BudgetNotificationSender
+	baseURL  string
 }
 
 func NewBudgetService(
-	woRepo repository.WorkOrderRepository,
-	wosRepo repository.WorkOrderServiceRepository,
-	custRepo repository.CustomerRepository,
-	emailProv email.Provider,
+	woRepo application.WorkOrderRepository,
+	wosRepo application.WorkOrderServiceRepository,
+	custRepo application.CustomerRepository,
+	notifier application.BudgetNotificationSender,
 	baseURL string,
 ) BudgetService {
 	return &budgetService{
-		woRepo:    woRepo,
-		wosRepo:   wosRepo,
-		custRepo:  custRepo,
-		emailProv: emailProv,
-		baseURL:   baseURL,
+		woRepo:   woRepo,
+		wosRepo:  wosRepo,
+		custRepo: custRepo,
+		notifier: notifier,
+		baseURL:  baseURL,
 	}
 }
 
-func (s *budgetService) GenerateAndSendBudget(ctx context.Context, workOrderID uuid.UUID) error {
+func (s *budgetService) GenerateAndSendBudget(ctx context.Context, workOrderID uuid.UUID, previousStatus *domain.WorkOrderStatus) error {
 	services, err := s.wosRepo.FindByWorkOrderID(ctx, workOrderID)
 	if err != nil {
 		return fmt.Errorf("budget: find services: %w", err)
@@ -65,26 +66,19 @@ func (s *budgetService) GenerateAndSendBudget(ctx context.Context, workOrderID u
 		return fmt.Errorf("budget: find work order: %w", err)
 	}
 
-	wo.TotalEstimatedPriceCents = totalCents
-	now := time.Now()
-	wo.QuoteSentAt = &now
-	if _, err := s.woRepo.Update(ctx, wo); err != nil {
-		return fmt.Errorf("budget: update work order: %w", err)
-	}
-
 	customer, err := s.custRepo.FindByID(ctx, wo.CustomerID)
 	if err != nil {
 		return fmt.Errorf("budget: find customer: %w", err)
 	}
 
-	var serviceItems []email.BudgetServiceItem
+	var serviceItems []application.BudgetNotificationService
 	for _, svc := range services {
 		estimatedTimeMinutes := svc.ServiceEstimatedTimeMinutesSnapshot
 		if shortagesByServiceID[svc.ID] {
 			estimatedTimeMinutes += shortageExtraEstimatedTimeMinutes
 		}
 
-		serviceItems = append(serviceItems, email.BudgetServiceItem{
+		serviceItems = append(serviceItems, application.BudgetNotificationService{
 			Title:       svc.ServiceTitleSnapshot,
 			Amount:      formatCents(svc.ServicePriceCentsSnapshot),
 			Estimated:   formatEstimatedTimeMinutes(estimatedTimeMinutes),
@@ -93,29 +87,40 @@ func (s *budgetService) GenerateAndSendBudget(ctx context.Context, workOrderID u
 		})
 	}
 
-	data := email.BudgetEmailData{
-		CustomerName:   customer.Name,
-		Amount:         formatCents(totalCents),
-		BudgetLink:     fmt.Sprintf("%s/work-orders/%s", s.baseURL, workOrderID),
-		Services:       serviceItems,
-		ApproveAllLink: fmt.Sprintf("%s/public/approvals/work-orders/%s/approve-all", s.baseURL, workOrderID),
-		RejectAllLink:  fmt.Sprintf("%s/public/approvals/work-orders/%s/reject-all", s.baseURL, workOrderID),
+	previousStatusLabel := ""
+	if previousStatus != nil {
+		previousStatusLabel = domain.WorkOrderStatusLabel(*previousStatus)
 	}
 
-	body, err := email.RenderBudgetEmail(data)
-	if err != nil {
-		return fmt.Errorf("budget: render email: %w", err)
+	notification := application.BudgetNotification{
+		CustomerName:        customer.Name,
+		CustomerEmail:       customer.Email,
+		WorkOrderID:         workOrderID,
+		WorkOrderCode:       wo.Code,
+		PreviousStatusLabel: previousStatusLabel,
+		NewStatusLabel:      domain.WorkOrderStatusLabel(domain.WorkOrderStatusWaitingApproval),
+		Amount:              formatCents(totalCents),
+		BudgetLink:          fmt.Sprintf("%s/work-orders/%s", s.baseURL, workOrderID),
+		Services:            serviceItems,
+		ApproveAllLink:      fmt.Sprintf("%s/public/approvals/work-orders/%s/approve-all", s.baseURL, workOrderID),
+		RejectAllLink:       fmt.Sprintf("%s/public/approvals/work-orders/%s/reject-all", s.baseURL, workOrderID),
 	}
 
-	msg := email.Message{
-		To:      []string{customer.Email},
-		Subject: fmt.Sprintf("Orçamento - OS %s", wo.Code),
-		Body:    body,
-		HTML:    true,
+	if s.notifier == nil {
+		log.Printf("budget: notifier not configured for work order %s", workOrderID)
+		return nil
 	}
 
-	if err := s.emailProv.Send(ctx, msg); err != nil {
-		return fmt.Errorf("budget: send email: %w", err)
+	if err := s.notifier.SendBudget(ctx, notification); err != nil {
+		log.Printf("budget: send email for work order %s: %v", workOrderID, err)
+		return nil
+	}
+
+	wo.TotalEstimatedPriceCents = totalCents
+	now := time.Now()
+	wo.QuoteSentAt = &now
+	if _, err := s.woRepo.Update(ctx, wo); err != nil {
+		return fmt.Errorf("budget: update work order: %w", err)
 	}
 
 	return nil

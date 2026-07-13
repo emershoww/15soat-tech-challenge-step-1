@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/ESSantana/15soat-tech-challenge-step-1/internal/application"
 	"github.com/ESSantana/15soat-tech-challenge-step-1/internal/config"
 	"github.com/ESSantana/15soat-tech-challenge-step-1/internal/handler"
 	"github.com/ESSantana/15soat-tech-challenge-step-1/internal/repository"
@@ -37,7 +38,7 @@ func RegisterRoutes(app *fiber.App, db *pgxpool.Pool, cfg *config.Config, emailP
 	registerCustomer(app, db, cfg.JWT.SecretKey)
 	registerVehicle(app, db, cfg.JWT.SecretKey)
 	registerSupply(app, db, cfg.JWT.SecretKey)
-	registerWorkOrderServicePublic(app, db, emailProv)
+	registerWorkOrderServicePublic(app, db, emailProv, cfg.Server.BaseURL)
 	registerPublicWorkOrder(app, db)
 	registerWorkOrder(app, db, cfg.JWT.SecretKey, emailProv, cfg.Server.BaseURL)
 	registerWorkshopService(app, db, cfg.JWT.SecretKey)
@@ -142,14 +143,17 @@ func registerWorkOrder(app *fiber.App, db *pgxpool.Pool, jwtSecretKey string, em
 	vehicleRepo := repository.NewVehicleRepository(db)
 	wsRepo := repository.NewWorkshopServiceRepository(db)
 	supplyRepo := repository.NewSupplyRepository(db)
-
-	statusSvc := service.NewWorkOrderStatusService(workOrderRepo, wosRepo)
+	var budgetNotifier application.BudgetNotificationSender
+	if emailProv != nil {
+		budgetNotifier = email.NewWorkOrderNotificationSender(emailProv)
+	}
+	budgetSvc := service.NewBudgetService(workOrderRepo, wosRepo, customerRepo, budgetNotifier, baseURL)
+	statusSvc := service.NewWorkOrderStatusServiceWithNotifications(workOrderRepo, wosRepo, customerRepo, emailProv, baseURL)
 	workOrderSvc := service.NewWorkOrderService(workOrderRepo, vehicleRepo)
-	budgetSvc := service.NewBudgetService(workOrderRepo, wosRepo, customerRepo, emailProv, baseURL)
-	creationSvc := service.NewWorkOrderCreationService(workOrderRepo, wosRepo, wsRepo, supplyRepo, statusSvc)
+	creationSvc := service.NewWorkOrderCreationService(workOrderRepo, wosRepo, wsRepo, supplyRepo, statusSvc, service.WithBudgetRefresh(budgetSvc))
 	userRepo := repository.NewUserRepository(db)
 	userSvc := service.NewUserService(userRepo, jwtSecretKey)
-	workOrderHandler := handler.NewWorkOrderHandler(workOrderSvc, budgetSvc, creationSvc, statusSvc, userSvc)
+	workOrderHandler := handler.NewWorkOrderHandler(workOrderSvc, creationSvc, statusSvc, userSvc)
 
 	group := app.Group("/work-orders", middlewares.Auth(jwtSecretKey), middlewares.RequireRoles(middlewares.RoleAdmin, middlewares.RoleEmployee))
 	group.Post("/", workOrderHandler.Create)
@@ -175,12 +179,14 @@ func registerPublicWorkOrder(app *fiber.App, db *pgxpool.Pool) {
 	public.Get("/:code", publicHandler.GetByCode)
 }
 
-func registerWorkOrderServicePublic(app *fiber.App, db *pgxpool.Pool, emailProv email.Provider) {
+func registerWorkOrderServicePublic(app *fiber.App, db *pgxpool.Pool, emailProv email.Provider, baseURL string) {
 	wosRepo := repository.NewWorkOrderServiceRepository(db)
 	woRepo := repository.NewWorkOrderRepository(db)
-	statusSvc := service.NewWorkOrderStatusService(woRepo, wosRepo)
+	customerRepo := repository.NewCustomerRepository(db)
+	notificationSender := email.NewWorkOrderNotificationSender(emailProv)
+	statusSvc := service.NewWorkOrderStatusServiceWithNotifications(woRepo, wosRepo, customerRepo, emailProv, baseURL)
 	itemSvc := service.NewWorkOrderItemService(wosRepo, woRepo, statusSvc,
-		service.WithPurchaseAlert(emailProv, "compras@oficina.com"))
+		service.WithPurchaseAlert(notificationSender, "compras@oficina.com"))
 	wosHandler := handler.NewWorkOrderServiceHandler(itemSvc)
 
 	approval := app.Group("/public/approvals")
